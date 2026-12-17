@@ -224,7 +224,7 @@ doc->dot = r->last;
 var line: buf.Buffer;
 defer buf.Free(&line);
 while (true) {
-    var status = lineedit.ReadLine(&ed->reader, &line);
+    var status = lineedit.ReadLine(&ed->reader, &line, false, false);
     if (status < 0) { return false; }
     if (status == 0 || (line.len == 1 && line.data[0] == '.')) { break; }
     Add(out, line.data, line.len);
@@ -529,6 +529,28 @@ if (op == 'g' || op == 'v') {
 if (r.last > doc->lines || (r.first < 1 && op != 'a' && op != 'i')) {
     return Fail(ed, "Invalid address");
 }
+if (op == 'C') {
+    if (*cmd->p != 0) { return Fail(ed, "Unexpected suffix"); }
+    if (r.first != r.last) { return Fail(ed, "Expected one line"); }
+    var start = Offset(doc, r.first - 1);
+    var end = EndLine(doc->text.data, start);
+    var line: buf.Buffer;
+    defer buf.Free(&line);
+    Add(&line, doc->text.data + start, end - start);
+    var status = lineedit.ReadLine(&ed->reader, &line, false, true);
+    if (status <= 0) { return Fail(ed, "Interactive edit failed"); }
+    var changed = line.len != end - start;
+    if (!changed) {
+        for (var i: usize = 0; i < line.len; i++) {
+            if (line.data[i] != doc->text.data[start + i]) { changed = true; break; }
+        }
+    }
+    if (changed) {
+        Add(&line, "\n", 1);
+        Edit(ed, start, end + 1, &line, r.first);
+    } else { doc->dot = r.first; }
+    return 0;
+}
 if (op == 's') { return Substitute(ed, cmd, &r); }
 if (op == 'd' || op == 'j' || op == 'm' || op == 't' || op == 'a' || op == 'i' || op == 'c') {
     var length = str.Len(cmd->p as str);
@@ -621,6 +643,7 @@ defer buf.Free(&ed.previous.text);
 defer buf.Free(&ed.file);
 defer buf.Free(&ed.patternText);
 defer buf.Free(&ed.shellCmd);
+defer lineedit.FreeHistory(&ed.reader);
 var arg: int = 1;
 if (arg < os.ArgCount() && str.Equals(os.Arg(arg), "-s")) { ed.silent = true; arg++; }
 if (arg < os.ArgCount() && str.Equals(os.Arg(arg), "--")) { arg++; }
@@ -636,11 +659,12 @@ var input: buf.Buffer;
 defer buf.Free(&input);
 io.Print("Welcome to emergent ed. Version 0.0.1.");
 while (true) {
-    var status = lineedit.ReadLine(&ed.reader, &input);
+    var status = lineedit.ReadLine(&ed.reader, &input, true, false);
     if (status <= 0) {
         if (status < 0 || (ed.current.version != ed.saved && !ed.warned)) { Say("?\n"); failed = true; }
         break;
     }
+    if (!lineedit.AddHistory(&ed.reader, &input)) { sys.Exit(12); }
     var cmd: Parser = {input.data};
     ed.suffix = 0;
     var result = Command(&ed, &cmd);

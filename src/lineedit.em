@@ -4,6 +4,8 @@ struct Reader {
     rxData: [64]u8;
     rxPos: usize;
     rxLen: usize;
+    history: [100]buf.Buffer;
+    historyLen: usize;
 };
 
 struct Termios {
@@ -32,6 +34,9 @@ struct LineState {
     line: *buf.Buffer;
     cursor: usize;
     prevCursorRow: usize;
+    historyPos: usize;
+    historyEnabled: bool;
+    draft: buf.Buffer;
 };
 
 -[Init] -> void
@@ -415,6 +420,44 @@ FinishLine(st);
 SetTermios(0, orig);
 return fs.WriteAll(1, suffix, str.Len(suffix)) >= 0;
 
+// History is bounded and contains commands only, never text entered in input mode.
+-[FreeHistory] {reader: *Reader} -> void
+for (var i: usize = 0; i < reader->historyLen; i++) { buf.Free(&reader->history[i]); }
+
+-[AddHistory] {reader: *Reader, line: *buf.Buffer} -> bool
+if (line->len == 0) { return true; }
+if (reader->historyLen == 100) {
+    buf.Free(&reader->history[0]);
+    for (var i: usize = 1; i < 100; i++) { reader->history[i - 1] = reader->history[i]; }
+    reader->historyLen--;
+    var empty: buf.Buffer;
+    reader->history[reader->historyLen] = empty;
+}
+if (!buf.Append(&reader->history[reader->historyLen], line->data, line->len)) { return false; }
+reader->historyLen++;
+return true;
+
+-[MoveHistory] {reader: *Reader, st: *LineState, up: bool, dirty: *bool} -> void
+if (!st->historyEnabled) { return; }
+if (up) {
+    if (st->historyPos == 0) { return; }
+    if (st->historyPos == reader->historyLen) {
+        buf.Clear(&st->draft);
+        if (!buf.Append(&st->draft, st->line->data, st->line->len)) { return; }
+    }
+    st->historyPos--;
+} else {
+    if (st->historyPos >= reader->historyLen) { return; }
+    st->historyPos++;
+}
+var source = &st->draft;
+if (st->historyPos < reader->historyLen) { source = &reader->history[st->historyPos]; }
+if (!buf.Reserve(st->line, source->len)) { return; }
+buf.Clear(st->line);
+buf.Append(st->line, source->data, source->len);
+st->cursor = st->line->len;
+*dirty = true;
+
 -[HandleEscape] {reader: *Reader, st: *LineState, dirty: *bool} -> void
 // Short poll timeout distinguishes standalone Esc from multi-byte arrow/function sequences.
 var b1 = ReadByteTimed(reader, 50);
@@ -441,7 +484,9 @@ if (b1 == '[') {
     var modifier: i64 = 1;
     ParseCsiParams(&params[0], plen, &first, &modifier);
     var wordMod = modifier > 1 && (((modifier - 1) & 6) != 0);
-    if (finalByte == 'D') { MoveLeft(st, wordMod, dirty); }
+    if (finalByte == 'A' && modifier == 1) { MoveHistory(reader, st, true, dirty); }
+    else if (finalByte == 'B' && modifier == 1) { MoveHistory(reader, st, false, dirty); }
+    else if (finalByte == 'D') { MoveLeft(st, wordMod, dirty); }
     else if (finalByte == 'C') { MoveRight(st, wordMod, dirty); }
     else if (finalByte == 'H') { MoveHome(st, dirty); }
     else if (finalByte == 'F') { MoveEnd(st, dirty); }
@@ -454,7 +499,9 @@ if (b1 == '[') {
 }
 if (b1 == 'O') {
     var b2 = ReadByteTimed(reader, 50);
-    if (b2 == 'D') { MoveLeft(st, false, dirty); }
+    if (b2 == 'A') { MoveHistory(reader, st, true, dirty); }
+    else if (b2 == 'B') { MoveHistory(reader, st, false, dirty); }
+    else if (b2 == 'D') { MoveLeft(st, false, dirty); }
     else if (b2 == 'C') { MoveRight(st, false, dirty); }
     else if (b2 == 'd') { MoveLeft(st, true, dirty); }
     else if (b2 == 'c') { MoveRight(st, true, dirty); }
@@ -467,23 +514,32 @@ else if (b1 == 'f' || b1 == 'F') { MoveRight(st, true, dirty); }
 else if (b1 == 127 || b1 == 8) { DeleteWordLeft(st, dirty); }
 
 // Return 1 for a line (without LF), 0 for EOF, negative errno on failure.
--[ReadLine] {reader: *Reader, line: *buf.Buffer} -> int
+-[ReadLine] {reader: *Reader, line: *buf.Buffer, historyEnabled: bool, initial: bool} -> int
 var orig: Termios;
 if (IsDumbTerm() || !GetTermios(0, &orig) || !IsTty(1)) {
+    if (initial) { return -1; }
     return io.ReadLine(line);
 }
-buf.Clear(line);
+if (!initial) { buf.Clear(line); }
 if (!buf.Reserve(line, 0)) { return -12; }
 if (!EnableRaw(&orig)) {
+    if (initial) { return -1; }
     return io.ReadLine(line);
 }
 defer SetTermios(0, &orig);
 
 var st: LineState;
 st.line = line;
-st.cursor = 0;
+st.cursor = line->len;
 st.prevCursorRow = 0;
-var dirty: bool = false;
+st.historyPos = reader->historyLen;
+st.historyEnabled = historyEnabled;
+defer buf.Free(&st.draft);
+var dirty: bool = initial && line->len > 0;
+if (dirty) {
+    if (!Refresh(&st)) { return -1; }
+    dirty = false;
+}
 
 while (true) {
     var b = ReadByte(reader);

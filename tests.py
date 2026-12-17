@@ -142,6 +142,39 @@ class LineEditTests(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("при-ет!\r\nhelXlo\r\n", out)
 
+    def test_edit_existing_line_and_undo(self):
+        rc, out = self.run_pty([
+            b"a\r", "привет".encode(), b"\rsecond\r.\r",
+            b"1C\r", b"\x1b[D\x1b[D!\r",
+            b"1p\r", b"u\r", b"1p\r",
+            b"2C\r", b"\x15\r", b"2n\r", b"Q\r",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertIn("прив!ет\r\n", out)
+        self.assertIn("привет\r\n", out)
+        self.assertIn("2\t\r\n", out)
+
+    def test_edit_existing_line_rejects_range(self):
+        rc, out = self.run_pty([
+            b"a\rfirst\rsecond\r.\r", b"1,2C\r", b",p\r", b"Q\r",
+        ])
+        self.assertEqual(rc, 1)
+        self.assertIn("?\r\n", out)
+        self.assertIn("first\r\nsecond\r\n", out)
+
+    def test_command_history_and_draft(self):
+        rc, out = self.run_pty([
+            b"a\r", b"history text\r", b".\r",
+            b"1p\r", b"1n\r",
+            b"\x1b[A\r",              # repeat 1n
+            b"\x1b[A\x1b[A\x1b[A\r",  # reach 1p
+            b"1\x1b[A\x1b[Bp\r",    # restore unfinished 1
+            b"Q\r",
+        ])
+        self.assertEqual(rc, 0)
+        self.assertEqual(out.count("1\thistory text\r\n"), 2)
+        self.assertEqual(out.count("history text\r\n"), 5)
+
     def test_wrapped_line_and_emoji_editing(self):
         rc, out = self.run_pty([
             b"a\r",
